@@ -52,11 +52,29 @@ enum class AppDestination(val label: String) {
     SETTINGS("Settings")
 }
 
+enum class ReminderLeadTime(val minutesBefore: Int, val label: String) {
+    AT_TIME(0, "At task time"),
+    FIVE_MINUTES(5, "5 minutes before"),
+    TEN_MINUTES(10, "10 minutes before"),
+    FIFTEEN_MINUTES(15, "15 minutes before"),
+    THIRTY_MINUTES(30, "30 minutes before");
+
+    companion object {
+        fun fromMinutes(minutes: Int): ReminderLeadTime =
+            entries.find { it.minutesBefore == minutes } ?: AT_TIME
+    }
+}
+
 data class TaskItem(
     val id: Long = 0L,
     val title: String,
     val description: String,
     val dueDateUtcMillis: Long?,
+    val dueHour: Int? = null,
+    val dueMinute: Int? = null,
+    val reminderEnabled: Boolean = false,
+    val reminderLeadTime: ReminderLeadTime = ReminderLeadTime.AT_TIME,
+    val lastNotifiedTriggerMillis: Long? = null,
     val priority: TaskPriority,
     val category: TaskCategory,
     val isCompleted: Boolean,

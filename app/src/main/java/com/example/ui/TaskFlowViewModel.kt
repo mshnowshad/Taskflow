@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.model.AppDestination
+import com.example.data.model.ReminderLeadTime
 import com.example.data.model.TaskCategory
 import com.example.data.model.TaskItem
 import com.example.data.model.TaskPriority
@@ -13,6 +14,7 @@ import com.example.data.model.TaskStatusFilter
 import com.example.data.model.ThemePreference
 import com.example.data.model.UserSettings
 import com.example.data.repository.TaskRepository
+import com.example.notifications.ReminderEventBus
 import com.example.util.DateUtils
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,6 +43,10 @@ data class TaskEditorState(
     val title: String = "",
     val description: String = "",
     val dueDateUtcMillis: Long? = DateUtils.todayUtcMidnightMillis(),
+    val dueHour: Int? = null,
+    val dueMinute: Int? = null,
+    val reminderEnabled: Boolean = false,
+    val reminderLeadTime: ReminderLeadTime = ReminderLeadTime.AT_TIME,
     val priority: TaskPriority = TaskPriority.MEDIUM,
     val category: TaskCategory = TaskCategory.WORK,
     val titleError: String? = null
@@ -55,6 +61,7 @@ data class TaskFlowUiState(
     val onlyOverdue: Boolean = false,
     val activeSortOrder: TaskSortOrder = TaskSortOrder.DUE_DATE_ASC,
     val visibleTasks: List<TaskItem> = emptyList(),
+    val upcomingTasks: List<TaskItem> = emptyList(),
     val stats: TaskStats = TaskStats(),
     val userSettings: UserSettings = UserSettings(),
     val editorState: TaskEditorState = TaskEditorState(),
@@ -64,17 +71,32 @@ data class TaskFlowUiState(
 sealed interface TaskFlowEvent {
     data class TaskDeleted(val task: TaskItem) : TaskFlowEvent
     data class ShowMessage(val message: String) : TaskFlowEvent
+    data class ReminderTriggered(val task: TaskItem) : TaskFlowEvent
 }
 
 class TaskFlowViewModel(
-    private val repository: TaskRepository
+    private val repository: TaskRepository,
+    rescheduleOnInit: Boolean = true
 ) : ViewModel() {
 
     private val filterState = MutableStateFlow(TaskFilterState())
     private val editorState = MutableStateFlow(TaskEditorState())
 
-    private val _events = MutableSharedFlow<TaskFlowEvent>()
+    private val _events = MutableSharedFlow<TaskFlowEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<TaskFlowEvent> = _events.asSharedFlow()
+
+    init {
+        if (rescheduleOnInit) {
+            viewModelScope.launch {
+                repository.rescheduleAllActiveReminders()
+            }
+        }
+        viewModelScope.launch {
+            ReminderEventBus.triggeredTasks.collect { task ->
+                _events.emit(TaskFlowEvent.ReminderTriggered(task))
+            }
+        }
+    }
 
     val uiState: StateFlow<TaskFlowUiState> = combine(
         repository.tasks,
@@ -89,6 +111,7 @@ class TaskFlowViewModel(
             filter = filter,
             sortOrder = sortOrder
         )
+        val upcomingTasks = computeUpcomingTasks(allTasks)
 
         TaskFlowUiState(
             destination = filter.destination,
@@ -99,6 +122,7 @@ class TaskFlowViewModel(
             onlyOverdue = filter.onlyOverdue,
             activeSortOrder = sortOrder,
             visibleTasks = filteredTasks,
+            upcomingTasks = upcomingTasks,
             stats = stats,
             userSettings = settings,
             editorState = editor,
@@ -110,11 +134,47 @@ class TaskFlowViewModel(
         initialValue = TaskFlowUiState()
     )
 
+    fun openTaskFromNotification(taskId: Long) {
+        if (taskId <= 0L) return
+        viewModelScope.launch {
+            val task = repository.getTaskById(taskId) ?: return@launch
+            filterState.update {
+                it.copy(
+                    destination = if (task.isCompleted) AppDestination.COMPLETED else AppDestination.TODAY,
+                    onlyOverdue = false
+                )
+            }
+            openEditTaskModal(task)
+        }
+    }
+
+    private fun computeUpcomingTasks(tasks: List<TaskItem>): List<TaskItem> {
+        val todayMillis = DateUtils.todayUtcMidnightMillis()
+        return tasks
+            .filter { !it.isCompleted && it.dueDateUtcMillis != null && it.dueDateUtcMillis >= todayMillis }
+            .sortedWith(
+                compareBy<TaskItem>(
+                    { it.dueDateUtcMillis ?: Long.MAX_VALUE },
+                    { it.dueHour ?: Int.MAX_VALUE },
+                    { it.dueMinute ?: Int.MAX_VALUE },
+                    { -it.priority.weight }
+                )
+            )
+            .take(5)
+    }
+
     private fun computeStats(tasks: List<TaskItem>): TaskStats {
         val total = tasks.size
         val completed = tasks.count { it.isCompleted }
         val pending = total - completed
-        val overdue = tasks.count { DateUtils.isOverdue(it.dueDateUtcMillis, it.isCompleted) }
+        val overdue = tasks.count {
+            DateUtils.isOverdue(
+                dueDateUtcMillis = it.dueDateUtcMillis,
+                isCompleted = it.isCompleted,
+                dueHour = it.dueHour,
+                dueMinute = it.dueMinute
+            )
+        }
         val dueToday = tasks.count { !it.isCompleted && DateUtils.isDueToday(it.dueDateUtcMillis) }
         return TaskStats(
             total = total,
@@ -137,7 +197,12 @@ class TaskFlowViewModel(
                 AppDestination.MY_TASKS -> true
                 AppDestination.TODAY -> {
                     DateUtils.isDueToday(task.dueDateUtcMillis) ||
-                        DateUtils.isOverdue(task.dueDateUtcMillis, task.isCompleted)
+                        DateUtils.isOverdue(
+                            dueDateUtcMillis = task.dueDateUtcMillis,
+                            isCompleted = task.isCompleted,
+                            dueHour = task.dueHour,
+                            dueMinute = task.dueMinute
+                        )
                 }
                 AppDestination.COMPLETED -> task.isCompleted
                 AppDestination.SETTINGS -> true
@@ -153,7 +218,12 @@ class TaskFlowViewModel(
             }
 
             val matchesOverdue = if (filter.onlyOverdue) {
-                DateUtils.isOverdue(task.dueDateUtcMillis, task.isCompleted)
+                DateUtils.isOverdue(
+                    dueDateUtcMillis = task.dueDateUtcMillis,
+                    isCompleted = task.isCompleted,
+                    dueHour = task.dueHour,
+                    dueMinute = task.dueMinute
+                )
             } else {
                 true
             }
@@ -173,17 +243,22 @@ class TaskFlowViewModel(
             TaskSortOrder.DUE_DATE_ASC -> compareBy<TaskItem>(
                 { it.isCompleted },
                 { it.dueDateUtcMillis ?: Long.MAX_VALUE },
+                { it.dueHour ?: Int.MAX_VALUE },
+                { it.dueMinute ?: Int.MAX_VALUE },
                 { -it.priority.weight }
             )
             TaskSortOrder.DUE_DATE_DESC -> compareBy<TaskItem>(
                 { it.isCompleted },
                 { -(it.dueDateUtcMillis ?: Long.MIN_VALUE) },
+                { -(it.dueHour ?: Int.MIN_VALUE) },
+                { -(it.dueMinute ?: Int.MIN_VALUE) },
                 { -it.priority.weight }
             )
             TaskSortOrder.PRIORITY_DESC -> compareBy<TaskItem>(
                 { it.isCompleted },
                 { -it.priority.weight },
-                { it.dueDateUtcMillis ?: Long.MAX_VALUE }
+                { it.dueDateUtcMillis ?: Long.MAX_VALUE },
+                { it.dueHour ?: Int.MAX_VALUE }
             )
             TaskSortOrder.CREATED_DESC -> compareBy<TaskItem>(
                 { it.isCompleted },
@@ -261,8 +336,10 @@ class TaskFlowViewModel(
             title = "",
             description = "",
             dueDateUtcMillis = DateUtils.todayUtcMidnightMillis(),
-            priority = TaskPriority.MEDIUM,
-            category = TaskCategory.WORK,
+            dueHour = null,
+            dueMinute = null,
+            reminderEnabled = false,
+            reminderLeadTime = ReminderLeadTime.AT_TIME,
             titleError = null
         )
     }
@@ -274,6 +351,10 @@ class TaskFlowViewModel(
             title = task.title,
             description = task.description,
             dueDateUtcMillis = task.dueDateUtcMillis,
+            dueHour = task.dueHour,
+            dueMinute = task.dueMinute,
+            reminderEnabled = task.reminderEnabled,
+            reminderLeadTime = task.reminderLeadTime,
             priority = task.priority,
             category = task.category,
             titleError = null
@@ -298,7 +379,55 @@ class TaskFlowViewModel(
     }
 
     fun onEditorDueDateChange(dueDateUtcMillis: Long?) {
-        editorState.update { it.copy(dueDateUtcMillis = dueDateUtcMillis) }
+        editorState.update { current ->
+            if (dueDateUtcMillis == null) {
+                current.copy(
+                    dueDateUtcMillis = null,
+                    dueHour = null,
+                    dueMinute = null,
+                    reminderEnabled = false
+                )
+            } else {
+                current.copy(dueDateUtcMillis = dueDateUtcMillis)
+            }
+        }
+    }
+
+    fun onEditorDueTimeChange(hour: Int?, minute: Int?) {
+        editorState.update { current ->
+            if (hour == null || minute == null) {
+                current.copy(
+                    dueHour = null,
+                    dueMinute = null,
+                    reminderEnabled = false
+                )
+            } else {
+                current.copy(
+                    dueDateUtcMillis = current.dueDateUtcMillis ?: DateUtils.todayUtcMidnightMillis(),
+                    dueHour = hour,
+                    dueMinute = minute
+                )
+            }
+        }
+    }
+
+    fun onEditorReminderToggle(enabled: Boolean) {
+        editorState.update { current ->
+            if (enabled) {
+                current.copy(
+                    reminderEnabled = true,
+                    dueDateUtcMillis = current.dueDateUtcMillis ?: DateUtils.todayUtcMidnightMillis(),
+                    dueHour = current.dueHour ?: 9,
+                    dueMinute = current.dueMinute ?: 0
+                )
+            } else {
+                current.copy(reminderEnabled = false)
+            }
+        }
+    }
+
+    fun onEditorReminderLeadTimeChange(leadTime: ReminderLeadTime) {
+        editorState.update { it.copy(reminderLeadTime = leadTime) }
     }
 
     fun onEditorPriorityChange(priority: TaskPriority) {
@@ -324,16 +453,46 @@ class TaskFlowViewModel(
                     title = trimmedTitle,
                     description = current.description,
                     dueDateUtcMillis = current.dueDateUtcMillis,
+                    dueHour = current.dueHour,
+                    dueMinute = current.dueMinute,
+                    reminderEnabled = current.reminderEnabled,
+                    reminderLeadTime = current.reminderLeadTime,
                     priority = current.priority,
                     category = current.category
                 )
                 _events.emit(TaskFlowEvent.ShowMessage("Task added"))
             } else {
+                val oldTrigger = DateUtils.computeReminderTriggerMillis(
+                    dueDateUtcMillis = existing.dueDateUtcMillis,
+                    dueHour = existing.dueHour,
+                    dueMinute = existing.dueMinute,
+                    leadTime = existing.reminderLeadTime
+                )
+                val newTrigger = DateUtils.computeReminderTriggerMillis(
+                    dueDateUtcMillis = current.dueDateUtcMillis,
+                    dueHour = current.dueHour,
+                    dueMinute = current.dueMinute,
+                    leadTime = current.reminderLeadTime
+                )
+                val scheduleChanged = oldTrigger != newTrigger ||
+                    existing.reminderEnabled != current.reminderEnabled
+
+                val nextLastNotified = if (!current.reminderEnabled || scheduleChanged) {
+                    null
+                } else {
+                    existing.lastNotifiedTriggerMillis
+                }
+
                 repository.updateTask(
                     existing.copy(
                         title = trimmedTitle,
                         description = current.description,
                         dueDateUtcMillis = current.dueDateUtcMillis,
+                        dueHour = current.dueHour,
+                        dueMinute = current.dueMinute,
+                        reminderEnabled = current.reminderEnabled,
+                        reminderLeadTime = current.reminderLeadTime,
+                        lastNotifiedTriggerMillis = nextLastNotified,
                         priority = current.priority,
                         category = current.category
                     )

@@ -4,13 +4,18 @@ import com.example.data.local.SettingsStorage
 import com.example.data.local.TaskDao
 import com.example.data.local.TaskEntity
 import com.example.data.model.AppDestination
+import com.example.data.model.ReminderLeadTime
 import com.example.data.model.TaskCategory
+import com.example.data.model.TaskItem
 import com.example.data.model.TaskPriority
 import com.example.data.model.TaskSortOrder
 import com.example.data.model.TaskStatusFilter
 import com.example.data.model.ThemePreference
 import com.example.data.model.UserSettings
 import com.example.data.repository.TaskRepository
+import com.example.notifications.ReminderEventBus
+import com.example.notifications.ReminderScheduler
+import com.example.ui.TaskFlowEvent
 import com.example.ui.TaskFlowViewModel
 import com.example.util.DateUtils
 import kotlinx.coroutines.Dispatchers
@@ -27,8 +32,10 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -42,6 +49,12 @@ class ExampleUnitTest {
         private var nextId = 1L
 
         override fun observeAllTasks(): Flow<List<TaskEntity>> = items.asStateFlow()
+
+        override suspend fun getActiveReminderTasks(): List<TaskEntity> =
+            items.value.filter { !it.isCompleted && it.reminderEnabled }
+
+        override suspend fun getTaskById(taskId: Long): TaskEntity? =
+            items.value.firstOrNull { it.id == taskId }
 
         override suspend fun insertTask(task: TaskEntity): Long {
             val id = if (task.id == 0L) nextId++ else task.id
@@ -57,6 +70,12 @@ class ExampleUnitTest {
         override suspend fun setTaskCompleted(taskId: Long, completed: Boolean, updatedAt: Long) {
             items.value = items.value.map {
                 if (it.id == taskId) it.copy(isCompleted = completed, updatedAtMillis = updatedAt) else it
+            }
+        }
+
+        override suspend fun markReminderNotified(taskId: Long, triggerMillis: Long) {
+            items.value = items.value.map {
+                if (it.id == taskId) it.copy(lastNotifiedTriggerMillis = triggerMillis) else it
             }
         }
 
@@ -86,6 +105,33 @@ class ExampleUnitTest {
         }
     }
 
+    private class FakeReminderScheduler : ReminderScheduler {
+        val scheduledTasks = mutableListOf<TaskItem>()
+        val cancelledTaskIds = mutableListOf<Long>()
+        val rescheduledBatches = mutableListOf<List<Long>>()
+        val shownNotifications = mutableListOf<Pair<Long, Long>>()
+
+        override fun hasNotificationPermission(): Boolean = true
+
+        override fun canScheduleExactAlarms(): Boolean = true
+
+        override fun scheduleReminder(task: TaskItem) {
+            scheduledTasks.add(task)
+        }
+
+        override fun cancelReminder(taskId: Long) {
+            cancelledTaskIds.add(taskId)
+        }
+
+        override fun rescheduleAllActiveReminders(tasks: List<TaskItem>) {
+            rescheduledBatches.add(tasks.map { it.id })
+        }
+
+        override fun showReminderNotification(task: TaskItem, triggerMillis: Long, playInAppTone: Boolean) {
+            shownNotifications.add(task.id to triggerMillis)
+        }
+    }
+
     @Before
     fun setup() {
         Dispatchers.setMain(testDispatcher)
@@ -98,8 +144,8 @@ class ExampleUnitTest {
 
     @Test
     fun fullTaskCrudFilteringSortingAndStatsTest() = runTest(testDispatcher) {
-        val repository = TaskRepository(FakeTaskDao(), FakeSettingsStorage())
-        val viewModel = TaskFlowViewModel(repository)
+        val repository = TaskRepository(FakeTaskDao(), FakeSettingsStorage(), FakeReminderScheduler())
+        val viewModel = TaskFlowViewModel(repository, rescheduleOnInit = false)
 
         val collectorJob = backgroundScope.launch {
             viewModel.uiState.collect()
@@ -113,7 +159,7 @@ class ExampleUnitTest {
         advanceUntilIdle()
         assertNotNull(viewModel.uiState.value.editorState.titleError)
 
-        // 2. Add 3 tasks (overdue high, today medium, future low)
+        // 2. Add 3 tasks (overdue high, today medium with missing time, future low)
         val today = DateUtils.todayUtcMidnightMillis()
         val overdueDate = DateUtils.addDaysUtcMidnightMillis(-2)
         val nextWeek = DateUtils.addDaysUtcMidnightMillis(7)
@@ -143,13 +189,14 @@ class ExampleUnitTest {
         )
         advanceUntilIdle()
 
-        // 3. Verify initial stats
+        // 3. Verify initial stats & legacy task without time formatting
         var state = viewModel.uiState.value
         assertEquals(3, state.stats.total)
         assertEquals(0, state.stats.completed)
         assertEquals(3, state.stats.pending)
         assertEquals(1, state.stats.overdue)
         assertEquals(1, state.stats.dueToday)
+        assertEquals("Today", DateUtils.formatDueDateAndTime(today, null, null))
 
         // 4. Toggle completion and verify stats update dynamically
         val standup = state.visibleTasks.first { it.title == "Team standup notes" }
@@ -171,7 +218,7 @@ class ExampleUnitTest {
         advanceUntilIdle()
         assertEquals(1, viewModel.uiState.value.visibleTasks.size)
 
-        // 6. Destination switching (Today & Completed)
+        // 6. Destination switching (Completed)
         viewModel.updateSearchQuery("")
         viewModel.selectDestination(AppDestination.COMPLETED)
         advanceUntilIdle()
@@ -197,5 +244,112 @@ class ExampleUnitTest {
         assertEquals(2, viewModel.uiState.value.stats.total)
 
         collectorJob.cancel()
+    }
+
+    @Test
+    fun backgroundAlarmSchedulingReschedulingCancellationAndEventsWork() = runTest(testDispatcher) {
+        val fakeDao = FakeTaskDao()
+        val fakeScheduler = FakeReminderScheduler()
+        val repository = TaskRepository(fakeDao, FakeSettingsStorage(), fakeScheduler)
+        val viewModel = TaskFlowViewModel(repository, rescheduleOnInit = false)
+
+        val observedEvents = mutableListOf<TaskFlowEvent>()
+        val uiJob = backgroundScope.launch { viewModel.uiState.collect() }
+        val eventJob = backgroundScope.launch {
+            viewModel.events.collect { observedEvents.add(it) }
+        }
+        advanceUntilIdle()
+
+        // 1. Create scheduled task at 10:00 AM with 5 minutes before reminder
+        val tomorrow = DateUtils.addDaysUtcMidnightMillis(1)
+        viewModel.openAddTaskModal()
+        viewModel.onEditorTitleChange("Study Mathematics")
+        viewModel.onEditorDueDateChange(tomorrow)
+        viewModel.onEditorDueTimeChange(10, 0)
+        viewModel.onEditorReminderToggle(true)
+        viewModel.onEditorReminderLeadTimeChange(ReminderLeadTime.FIVE_MINUTES)
+        viewModel.saveTaskFromEditor()
+        advanceUntilIdle()
+
+        val savedTask = viewModel.uiState.value.visibleTasks.first()
+        assertEquals(10, savedTask.dueHour)
+        assertEquals(0, savedTask.dueMinute)
+        assertTrue(savedTask.reminderEnabled)
+        assertEquals(ReminderLeadTime.FIVE_MINUTES, savedTask.reminderLeadTime)
+        assertEquals(1, fakeScheduler.scheduledTasks.size)
+        assertEquals(savedTask.id, fakeScheduler.scheduledTasks.first().id)
+
+        // Verify trigger calculation (10:00 AM - 5 min = 9:55 AM)
+        val scheduledMillis = DateUtils.computeScheduledDateTimeLocalMillis(tomorrow, 10, 0)!!
+        val triggerMillis = DateUtils.computeReminderTriggerMillis(
+            tomorrow,
+            10,
+            0,
+            ReminderLeadTime.FIVE_MINUTES
+        )!!
+        assertEquals(5 * 60_000L, scheduledMillis - triggerMillis)
+
+        // 2. Simulate receiver marking notified and emitting event
+        repository.markReminderNotified(savedTask.id, triggerMillis)
+        ReminderEventBus.emitTriggered(savedTask.copy(lastNotifiedTriggerMillis = triggerMillis))
+        testScheduler.runCurrent()
+        assertTrue(
+            "Expected ReminderTriggered for ${savedTask.id}, got $observedEvents",
+            observedEvents.any { it is TaskFlowEvent.ReminderTriggered && it.task.id == savedTask.id }
+        )
+        assertEquals(triggerMillis, viewModel.uiState.value.visibleTasks.first().lastNotifiedTriggerMillis)
+
+        // 3. Edit time to 2:30 PM -> resets lastNotifiedTriggerMillis and schedules updated time
+        viewModel.openEditTaskModal(viewModel.uiState.value.visibleTasks.first())
+        viewModel.onEditorDueTimeChange(14, 30)
+        viewModel.saveTaskFromEditor()
+        advanceUntilIdle()
+        val updated = viewModel.uiState.value.visibleTasks.first()
+        assertEquals(14, updated.dueHour)
+        assertEquals(30, updated.dueMinute)
+        assertNull(updated.lastNotifiedTriggerMillis)
+        assertEquals(2, fakeScheduler.scheduledTasks.size)
+
+        // 4. Reboot / Reschedule checks only active (uncompleted + reminderEnabled) tasks
+        repository.createTask(
+            title = "No Reminder Task",
+            description = "",
+            dueDateUtcMillis = tomorrow,
+            dueHour = 16,
+            dueMinute = 0,
+            reminderEnabled = false,
+            priority = TaskPriority.LOW,
+            category = TaskCategory.PERSONAL
+        )
+        advanceUntilIdle()
+        repository.rescheduleAllActiveReminders()
+        advanceUntilIdle()
+        assertEquals(listOf(savedTask.id), fakeScheduler.rescheduledBatches.last())
+
+        // 5. Completing task cancels its reminder
+        viewModel.toggleTaskCompleted(updated)
+        advanceUntilIdle()
+        assertTrue(fakeScheduler.cancelledTaskIds.contains(updated.id))
+
+        // Uncompleting task reschedules its reminder
+        viewModel.toggleTaskCompleted(viewModel.uiState.value.visibleTasks.first { it.id == updated.id })
+        advanceUntilIdle()
+        assertEquals(3, fakeScheduler.scheduledTasks.size)
+
+        // 6. Disabling reminder cancels its alarm
+        viewModel.openEditTaskModal(viewModel.uiState.value.visibleTasks.first { it.id == updated.id })
+        viewModel.onEditorReminderToggle(false)
+        viewModel.saveTaskFromEditor()
+        advanceUntilIdle()
+        assertFalse(viewModel.uiState.value.visibleTasks.first { it.id == updated.id }.reminderEnabled)
+        assertTrue(fakeScheduler.cancelledTaskIds.count { it == updated.id } >= 2)
+
+        // 7. Deleting task cancels its alarm
+        viewModel.deleteTask(viewModel.uiState.value.visibleTasks.first { it.id == updated.id })
+        advanceUntilIdle()
+        assertTrue(fakeScheduler.cancelledTaskIds.count { it == updated.id } >= 3)
+
+        uiJob.cancel()
+        eventJob.cancel()
     }
 }

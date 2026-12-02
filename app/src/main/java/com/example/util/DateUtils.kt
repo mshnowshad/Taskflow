@@ -1,5 +1,6 @@
 package com.example.util
 
+import com.example.data.model.ReminderLeadTime
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -40,9 +41,51 @@ object DateUtils {
         }.timeInMillis
     }
 
-    fun isOverdue(dueDateUtcMillis: Long?, isCompleted: Boolean): Boolean {
+    fun computeScheduledDateTimeLocalMillis(
+        dueDateUtcMillis: Long?,
+        dueHour: Int?,
+        dueMinute: Int?
+    ): Long? {
+        if (dueDateUtcMillis == null || dueHour == null || dueMinute == null) return null
+        val utcCal = Calendar.getInstance(utcTimeZone).apply {
+            timeInMillis = dueDateUtcMillis
+        }
+        return Calendar.getInstance().apply {
+            set(Calendar.YEAR, utcCal.get(Calendar.YEAR))
+            set(Calendar.MONTH, utcCal.get(Calendar.MONTH))
+            set(Calendar.DAY_OF_MONTH, utcCal.get(Calendar.DAY_OF_MONTH))
+            set(Calendar.HOUR_OF_DAY, dueHour)
+            set(Calendar.MINUTE, dueMinute)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+    }
+
+    fun computeReminderTriggerMillis(
+        dueDateUtcMillis: Long?,
+        dueHour: Int?,
+        dueMinute: Int?,
+        leadTime: ReminderLeadTime
+    ): Long? {
+        val scheduledMillis = computeScheduledDateTimeLocalMillis(dueDateUtcMillis, dueHour, dueMinute)
+            ?: return null
+        return scheduledMillis - (leadTime.minutesBefore * 60_000L)
+    }
+
+    fun isOverdue(
+        dueDateUtcMillis: Long?,
+        isCompleted: Boolean,
+        dueHour: Int? = null,
+        dueMinute: Int? = null,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Boolean {
         if (dueDateUtcMillis == null || isCompleted) return false
-        return dueDateUtcMillis < todayUtcMidnightMillis()
+        val scheduledMillis = computeScheduledDateTimeLocalMillis(dueDateUtcMillis, dueHour, dueMinute)
+        return if (scheduledMillis != null) {
+            scheduledMillis < nowMillis
+        } else {
+            dueDateUtcMillis < todayUtcMidnightMillis()
+        }
     }
 
     fun isDueToday(dueDateUtcMillis: Long?): Boolean {
@@ -65,6 +108,27 @@ object DateUtils {
                 }
                 formatter.format(Date(dueDateUtcMillis))
             }
+        }
+    }
+
+    fun formatTime(hour: Int?, minute: Int?): String? {
+        if (hour == null || minute == null) return null
+        val cal = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, hour)
+            set(Calendar.MINUTE, minute)
+            set(Calendar.SECOND, 0)
+        }
+        val formatter = SimpleDateFormat("h:mm a", Locale.getDefault())
+        return formatter.format(cal.time)
+    }
+
+    fun formatDueDateAndTime(dueDateUtcMillis: Long?, dueHour: Int?, dueMinute: Int?): String {
+        val dateText = formatDueDate(dueDateUtcMillis)
+        val timeText = formatTime(dueHour, dueMinute)
+        return if (dueDateUtcMillis != null && timeText != null) {
+            "$dateText • $timeText"
+        } else {
+            dateText
         }
     }
 

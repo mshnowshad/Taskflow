@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.Check
@@ -34,9 +35,12 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.EventAvailable
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.WarningAmber
@@ -744,7 +748,12 @@ fun TaskCard(
     onDelete: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val isOverdue = DateUtils.isOverdue(task.dueDateUtcMillis, task.isCompleted)
+    val isOverdue = DateUtils.isOverdue(
+        dueDateUtcMillis = task.dueDateUtcMillis,
+        isCompleted = task.isCompleted,
+        dueHour = task.dueHour,
+        dueMinute = task.dueMinute
+    )
     val cardAlpha by animateFloatAsState(
         targetValue = if (task.isCompleted) 0.78f else 1f,
         label = "taskAlpha"
@@ -867,8 +876,12 @@ fun TaskCard(
                         contentColor = MaterialTheme.colorScheme.onSecondaryContainer
                     )
 
-                    // Due Date Badge
-                    val dueText = DateUtils.formatDueDate(task.dueDateUtcMillis)
+                    // Due Date & Time Badge
+                    val dueText = DateUtils.formatDueDateAndTime(
+                        dueDateUtcMillis = task.dueDateUtcMillis,
+                        dueHour = task.dueHour,
+                        dueMinute = task.dueMinute
+                    )
                     val dueBg = when {
                         isOverdue -> BrandRoseContainer
                         DateUtils.isDueToday(task.dueDateUtcMillis) && !task.isCompleted ->
@@ -887,6 +900,24 @@ fun TaskCard(
                         containerColor = dueBg,
                         contentColor = dueFg
                     )
+
+                    // Reminder Badge (when enabled)
+                    if (task.reminderEnabled && !task.isCompleted) {
+                        val triggerMillis = DateUtils.computeReminderTriggerMillis(
+                            task.dueDateUtcMillis,
+                            task.dueHour,
+                            task.dueMinute,
+                            task.reminderLeadTime
+                        )
+                        val alreadyNotified = triggerMillis != null &&
+                            task.lastNotifiedTriggerMillis == triggerMillis
+                        BadgePill(
+                            text = if (alreadyNotified) "Reminded" else task.reminderLeadTime.label,
+                            icon = Icons.Default.NotificationsActive,
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
 
                     // Status Pill
                     val statusLabel = when {
@@ -1051,3 +1082,165 @@ fun EmptyTasksState(
         }
     }
 }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun UpcomingTasksSection(
+    upcomingTasks: List<TaskItem>,
+    onTaskClick: (TaskItem) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("upcoming_tasks_section")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Default.EventAvailable,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Upcoming Tasks",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                Text(
+                    text = "${upcomingTasks.size} scheduled",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            if (upcomingTasks.isEmpty()) {
+                Text(
+                    text = "No upcoming scheduled tasks yet. Set a due date and time when adding a task to see it here.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    upcomingTasks.forEach { task ->
+                        val dateText = DateUtils.formatDueDate(task.dueDateUtcMillis)
+                        val timeText = DateUtils.formatTime(task.dueHour, task.dueMinute) ?: "All day"
+                        val triggerMillis = DateUtils.computeReminderTriggerMillis(
+                            task.dueDateUtcMillis,
+                            task.dueHour,
+                            task.dueMinute,
+                            task.reminderLeadTime
+                        )
+                        val reminderStatus = when {
+                            !task.reminderEnabled -> "Off"
+                            triggerMillis != null && task.lastNotifiedTriggerMillis == triggerMillis ->
+                                "Notified"
+                            else -> task.reminderLeadTime.label
+                        }
+
+                        Surface(
+                            onClick = { onTaskClick(task) },
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("upcoming_task_item_${task.id}")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = task.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(
+                                                imageVector = Icons.Default.CalendarToday,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text(
+                                                text = dateText,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(
+                                                imageVector = Icons.Default.AccessTime,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text(
+                                                text = timeText,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.width(8.dp))
+
+                                BadgePill(
+                                    text = reminderStatus,
+                                    icon = if (task.reminderEnabled) {
+                                        Icons.Default.NotificationsActive
+                                    } else {
+                                        Icons.Default.NotificationsOff
+                                    },
+                                    containerColor = if (task.reminderEnabled) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant
+                                    },
+                                    contentColor = if (task.reminderEnabled) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

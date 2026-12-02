@@ -89,6 +89,7 @@ import com.example.ui.components.TaskCard
 import com.example.ui.components.TaskControlsBar
 import com.example.ui.components.TaskEditorDialog
 import com.example.ui.components.TaskFlowTopHeader
+import com.example.ui.components.UpcomingTasksSection
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.TaskFlowTheme
 import kotlinx.coroutines.launch
@@ -116,6 +117,12 @@ fun TaskFlowApp(viewModel: TaskFlowViewModel) {
                     snackbarHostState.showSnackbar(
                         message = event.message,
                         duration = SnackbarDuration.Short
+                    )
+                }
+                is TaskFlowEvent.ReminderTriggered -> {
+                    snackbarHostState.showSnackbar(
+                        message = "Reminder: ${event.task.title}",
+                        duration = SnackbarDuration.Long
                     )
                 }
             }
@@ -217,6 +224,9 @@ fun TaskFlowApp(viewModel: TaskFlowViewModel) {
                 onTitleChange = viewModel::onEditorTitleChange,
                 onDescriptionChange = viewModel::onEditorDescriptionChange,
                 onDueDateChange = viewModel::onEditorDueDateChange,
+                onDueTimeChange = viewModel::onEditorDueTimeChange,
+                onReminderToggle = viewModel::onEditorReminderToggle,
+                onReminderLeadTimeChange = viewModel::onEditorReminderLeadTimeChange,
                 onPriorityChange = viewModel::onEditorPriorityChange,
                 onCategoryChange = viewModel::onEditorCategoryChange,
                 onSave = viewModel::saveTaskFromEditor,
@@ -354,6 +364,12 @@ private fun TaskFlowScaffoldContent(
                                 onSelectStat = { status, overdue ->
                                     viewModel.applyQuickStatFilter(status, overdue)
                                 }
+                            )
+                        }
+                        item(key = "upcoming") {
+                            UpcomingTasksSection(
+                                upcomingTasks = uiState.upcomingTasks,
+                                onTaskClick = viewModel::openEditTaskModal
                             )
                         }
                     }
