@@ -1,15 +1,5 @@
 package com.example.ui.components
 
-import android.Manifest
-import android.app.AlarmManager
-import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
-import android.net.Uri
-import android.os.Build
-import android.provider.Settings
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
@@ -71,10 +61,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.core.content.ContextCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
 import com.example.data.model.ReminderLeadTime
 import com.example.data.model.TaskCategory
@@ -100,53 +86,11 @@ fun TaskEditorDialog(
     if (!editorState.isVisible) return
 
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
     var showDatePicker by remember { mutableStateOf(false) }
     var showTimePicker by remember { mutableStateOf(false) }
     var priorityExpanded by remember { mutableStateOf(false) }
     var categoryExpanded by remember { mutableStateOf(false) }
-
-    fun checkNotificationGranted(): Boolean =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-        } else {
-            true
-        }
-
-    fun checkExactAlarmsGranted(): Boolean =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-            am.canScheduleExactAlarms()
-        } else {
-            true
-        }
-
-    var hasNotificationPermission by remember(editorState.isVisible) {
-        mutableStateOf(checkNotificationGranted())
-    }
-    var hasExactAlarmPermission by remember(editorState.isVisible) {
-        mutableStateOf(checkExactAlarmsGranted())
-    }
-
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                hasNotificationPermission = checkNotificationGranted()
-                hasExactAlarmPermission = checkExactAlarmsGranted()
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    val notificationPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        hasNotificationPermission = granted
-    }
+    val alarmPermissions = remember(editorState.isVisible) { readAlarmPermissionStatus(context) }
 
     val todayMillis = remember { DateUtils.todayUtcMidnightMillis() }
     val tomorrowMillis = remember { DateUtils.addDaysUtcMidnightMillis(1) }
@@ -391,17 +335,7 @@ fun TaskEditorDialog(
                             }
                             Switch(
                                 checked = editorState.reminderEnabled,
-                                onCheckedChange = { enabled ->
-                                    onReminderToggle(enabled)
-                                    if (enabled &&
-                                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                                        !hasNotificationPermission
-                                    ) {
-                                        notificationPermissionLauncher.launch(
-                                            Manifest.permission.POST_NOTIFICATIONS
-                                        )
-                                    }
-                                },
+                                onCheckedChange = onReminderToggle,
                                 modifier = Modifier.testTag("reminder_toggle_switch")
                             )
                         }
@@ -409,7 +343,7 @@ fun TaskEditorDialog(
                         AnimatedVisibility(visible = editorState.reminderEnabled) {
                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Text(
-                                    text = "Notify me",
+                                    text = "Ring alarm",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -429,80 +363,24 @@ fun TaskEditorDialog(
                                     }
                                 }
 
-                                if (!hasNotificationPermission &&
-                                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-                                ) {
+                                val scheduledLocalMillis = DateUtils.computeScheduledDateTimeLocalMillis(
+                                    dueDateUtcMillis = editorState.dueDateUtcMillis,
+                                    dueHour = editorState.dueHour,
+                                    dueMinute = editorState.dueMinute
+                                )
+                                if (scheduledLocalMillis != null && scheduledLocalMillis <= System.currentTimeMillis()) {
                                     Surface(
                                         shape = RoundedCornerShape(12.dp),
                                         color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.6f)
                                     ) {
-                                        Row(
+                                        Text(
+                                            text = "Selected date and time is in the past. Choose a future time so the alarm can trigger.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer,
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(10.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween
-                                        ) {
-                                            Text(
-                                                text = "Notification permission is off. Allow notifications so background reminders can appear.",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onErrorContainer,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            TextButton(
-                                                onClick = {
-                                                    notificationPermissionLauncher.launch(
-                                                        Manifest.permission.POST_NOTIFICATIONS
-                                                    )
-                                                }
-                                            ) {
-                                                Text("Allow")
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if (!hasExactAlarmPermission &&
-                                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-                                ) {
-                                    Surface(
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f)
-                                    ) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(10.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween
-                                        ) {
-                                            Text(
-                                                text = "Exact alarms are off; Android will use approximate timing unless enabled.",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onTertiaryContainer,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            TextButton(
-                                                onClick = {
-                                                    val exactAlarmIntent = Intent(
-                                                        Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
-                                                        Uri.parse("package:${context.packageName}")
-                                                    )
-                                                    try {
-                                                        context.startActivity(exactAlarmIntent)
-                                                    } catch (_: Exception) {
-                                                        context.startActivity(
-                                                            Intent(
-                                                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                                                Uri.parse("package:${context.packageName}")
-                                                            )
-                                                        )
-                                                    }
-                                                }
-                                            ) {
-                                                Text("Settings")
-                                            }
-                                        }
+                                                .padding(10.dp)
+                                        )
                                     }
                                 }
 
@@ -517,7 +395,11 @@ fun TaskEditorDialog(
                                         modifier = Modifier.size(16.dp)
                                     )
                                     Text(
-                                        text = "Reminders are scheduled with Android AlarmManager to deliver notifications even when TaskFlow is closed or swiped away. On some devices, manufacturer battery optimization may delay alarms unless TaskFlow has Unrestricted battery access.",
+                                        text = if (alarmPermissions.allRequiredReady) {
+                                            "Rings as a full-screen alarm with Dismiss & Snooze even when TaskFlow is closed."
+                                        } else {
+                                            "Finish enabling Alarm Permissions on the Home screen or Settings so this alarm rings when TaskFlow is closed."
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )

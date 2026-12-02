@@ -111,9 +111,13 @@ class ExampleUnitTest {
         val rescheduledBatches = mutableListOf<List<Long>>()
         val shownNotifications = mutableListOf<Pair<Long, Long>>()
 
+        var testAlarmCount = 0
+
         override fun hasNotificationPermission(): Boolean = true
 
         override fun canScheduleExactAlarms(): Boolean = true
+
+        override fun isIgnoringBatteryOptimizations(): Boolean = true
 
         override fun scheduleReminder(task: TaskItem) {
             scheduledTasks.add(task)
@@ -129,6 +133,11 @@ class ExampleUnitTest {
 
         override fun showReminderNotification(task: TaskItem, triggerMillis: Long, playInAppTone: Boolean) {
             shownNotifications.add(task.id to triggerMillis)
+        }
+
+        override fun scheduleTestAlarm(delayMillis: Long): Long {
+            testAlarmCount++
+            return System.currentTimeMillis() + delayMillis
         }
     }
 
@@ -348,6 +357,11 @@ class ExampleUnitTest {
         viewModel.deleteTask(viewModel.uiState.value.visibleTasks.first { it.id == updated.id })
         advanceUntilIdle()
         assertTrue(fakeScheduler.cancelledTaskIds.count { it == updated.id } >= 3)
+
+        // 8. Test alarm scheduling triggers scheduler and emits feedback message
+        viewModel.scheduleTestAlarm()
+        advanceUntilIdle()
+        assertEquals(1, fakeScheduler.testAlarmCount)
 
         uiJob.cancel()
         eventJob.cancel()

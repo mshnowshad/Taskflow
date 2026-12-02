@@ -83,6 +83,7 @@ import com.example.R
 import com.example.data.model.AppDestination
 import com.example.data.model.TaskStats
 import com.example.data.model.TaskStatusFilter
+import com.example.ui.components.AlarmReliabilityCard
 import com.example.ui.components.EmptyTasksState
 import com.example.ui.components.StatsOverviewSection
 import com.example.ui.components.TaskCard
@@ -350,11 +351,18 @@ private fun TaskFlowScaffoldContent(
                             onSaveUserName = viewModel::updateUserName,
                             onSelectTheme = viewModel::updateThemePreference,
                             onSelectDefaultSort = viewModel::updateDefaultSortOrder,
-                            onClearCompleted = viewModel::clearCompletedTasks
+                            onClearCompleted = viewModel::clearCompletedTasks,
+                            onScheduleTestAlarm = viewModel::scheduleTestAlarm
                         )
                     }
                 } else {
                     if (uiState.destination == AppDestination.DASHBOARD) {
+                        item(key = "alarm_setup") {
+                            AlarmReliabilityCard(
+                                onScheduleTestAlarm = viewModel::scheduleTestAlarm,
+                                compactWhenReady = true
+                            )
+                        }
                         item(key = "stats") {
                             StatsOverviewSection(
                                 stats = uiState.stats,

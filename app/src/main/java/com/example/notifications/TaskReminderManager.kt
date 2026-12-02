@@ -12,6 +12,7 @@ import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -23,11 +24,21 @@ import com.example.util.DateUtils
 class TaskReminderManager(private val context: Context) : ReminderScheduler {
 
     companion object {
-        const val CHANNEL_ID = "taskflow_reminders"
+        const val CHANNEL_ID = "taskflow_alarm_reminders_v2"
+        private const val LEGACY_CHANNEL_ID = "taskflow_reminders"
         const val ACTION_TASK_REMINDER = "com.example.taskflow.ACTION_TASK_REMINDER"
+        const val ACTION_TEST_REMINDER = "com.example.taskflow.ACTION_TEST_REMINDER"
+        const val ACTION_SNOOZE_REMINDER = "com.example.taskflow.ACTION_SNOOZE_REMINDER"
         const val EXTRA_TASK_ID = "extra_task_id"
         const val EXTRA_TRIGGER_MILLIS = "extra_trigger_millis"
         const val EXTRA_OPEN_TASK_ID = "extra_open_task_id"
+        const val EXTRA_SNOOZE_TITLE = "extra_snooze_title"
+        const val EXTRA_SNOOZE_SUBTITLE = "extra_snooze_subtitle"
+        const val EXTRA_SNOOZE_DESCRIPTION = "extra_snooze_description"
+        const val EXTRA_SNOOZE_IS_TEST = "extra_snooze_is_test"
+        private const val TEST_NOTIFICATION_ID = 999_001
+        private const val SNOOZE_REQUEST_CODE_BASE = 777_000
+        private const val SNOOZE_DURATION_MS = 5 * 60_000L
     }
 
     init {
@@ -36,27 +47,34 @@ class TaskReminderManager(private val context: Context) : ReminderScheduler {
 
     private fun ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (manager.getNotificationChannel(LEGACY_CHANNEL_ID) != null) {
+                manager.deleteNotificationChannel(LEGACY_CHANNEL_ID)
+            }
+            val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
             val audioAttributes = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                .setUsage(AudioAttributes.USAGE_ALARM)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                 .build()
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Task Reminders",
+                "Task Alarms & Reminders",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "Scheduled task reminders and due alerts"
+                description = "Scheduled background task alarms and due alerts"
                 enableVibration(true)
+                enableLights(true)
+                lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+                setBypassDnd(true)
                 setSound(soundUri, audioAttributes)
             }
-            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             manager.createNotificationChannel(channel)
         }
     }
 
     override fun hasNotificationPermission(): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val runtimeGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(
                 context,
                 Manifest.permission.POST_NOTIFICATIONS
@@ -64,12 +82,18 @@ class TaskReminderManager(private val context: Context) : ReminderScheduler {
         } else {
             true
         }
+        return runtimeGranted && NotificationManagerCompat.from(context).areNotificationsEnabled()
     }
 
     override fun canScheduleExactAlarms(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         return alarmManager.canScheduleExactAlarms()
+    }
+
+    override fun isIgnoringBatteryOptimizations(): Boolean {
+        val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        return powerManager.isIgnoringBatteryOptimizations(context.packageName)
     }
 
     override fun scheduleReminder(task: TaskItem) {
@@ -89,38 +113,82 @@ class TaskReminderManager(private val context: Context) : ReminderScheduler {
             leadTime = task.reminderLeadTime
         ) ?: return
 
-        // Prevent scheduling an already-notified trigger
         if (task.lastNotifiedTriggerMillis == triggerMillis) return
 
         val now = System.currentTimeMillis()
-        // Do not schedule or re-trigger tasks whose actual scheduled time has already passed
         if (scheduledMillis <= now) return
 
-        // If the lead-time reminder window just began (e.g., 15 min before a task due in 5 min),
-        // schedule immediately while keeping triggerMillis as the deduplication key.
         val alarmFireAtMillis = if (triggerMillis <= now) now + 500L else triggerMillis
-
-        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val pendingIntent = buildAlarmPendingIntent(task.id, triggerMillis)
+        val showAppIntent = buildOpenTaskPendingIntent(task.id)
+        scheduleSystemAlarm(alarmFireAtMillis, pendingIntent, showAppIntent)
+    }
 
+    override fun scheduleTestAlarm(delayMillis: Long): Long {
+        val triggerAt = System.currentTimeMillis() + delayMillis.coerceAtLeast(3_000L)
+        val intent = Intent(context, TaskReminderReceiver::class.java).apply {
+            action = ACTION_TEST_REMINDER
+            data = Uri.parse("taskflow://reminder/test")
+        }
+        val pendingIntent = PendingIntent.getBroadcast(
+            context,
+            TEST_NOTIFICATION_ID,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val showAppIntent = buildOpenTaskPendingIntent(-1L)
+        scheduleSystemAlarm(triggerAt, pendingIntent, showAppIntent)
+        return triggerAt
+    }
+
+    fun scheduleSnoozeAlarm(
+        taskId: Long,
+        title: String,
+        subtitle: String,
+        description: String,
+        isTest: Boolean
+    ) {
+        val triggerAt = System.currentTimeMillis() + SNOOZE_DURATION_MS
+        val requestCode = SNOOZE_REQUEST_CODE_BASE + (if (taskId > 0L) taskId.toInt() else 0)
+        val intent = Intent(context, TaskReminderReceiver::class.java).apply {
+            action = ACTION_SNOOZE_REMINDER
+            data = Uri.parse("taskflow://snooze/$taskId")
+            putExtra(EXTRA_TASK_ID, taskId)
+            putExtra(EXTRA_SNOOZE_TITLE, title)
+            putExtra(EXTRA_SNOOZE_SUBTITLE, subtitle)
+            putExtra(EXTRA_SNOOZE_DESCRIPTION, description)
+            putExtra(EXTRA_SNOOZE_IS_TEST, isTest)
+        }
+        val pendingIntent = PendingIntent.getBroadcast(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        scheduleSystemAlarm(triggerAt, pendingIntent, buildOpenTaskPendingIntent(taskId))
+    }
+
+    private fun scheduleSystemAlarm(
+        triggerAtMillis: Long,
+        pendingIntent: PendingIntent,
+        showAppIntent: PendingIntent
+    ) {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         try {
             if (canScheduleExactAlarms()) {
-                alarmManager.setExactAndAllowWhileIdle(
-                    AlarmManager.RTC_WAKEUP,
-                    alarmFireAtMillis,
-                    pendingIntent
-                )
+                val alarmClockInfo = AlarmManager.AlarmClockInfo(triggerAtMillis, showAppIntent)
+                alarmManager.setAlarmClock(alarmClockInfo, pendingIntent)
             } else {
                 alarmManager.setAndAllowWhileIdle(
                     AlarmManager.RTC_WAKEUP,
-                    alarmFireAtMillis,
+                    triggerAtMillis,
                     pendingIntent
                 )
             }
         } catch (_: SecurityException) {
             alarmManager.setAndAllowWhileIdle(
                 AlarmManager.RTC_WAKEUP,
-                alarmFireAtMillis,
+                triggerAtMillis,
                 pendingIntent
             )
         }
@@ -157,68 +225,115 @@ class TaskReminderManager(private val context: Context) : ReminderScheduler {
         triggerMillis: Long,
         playInAppTone: Boolean
     ) {
-        ensureNotificationChannel()
-        if (!hasNotificationPermission()) return
-
         val scheduledText = DateUtils.formatDueDateAndTime(
             task.dueDateUtcMillis,
             task.dueHour,
             task.dueMinute
         )
-        val subtitle = buildString {
-            append(scheduledText)
-            append(" • ")
-            append(task.reminderLeadTime.label)
+        val subtitle = "$scheduledText • ${task.reminderLeadTime.label}"
+        triggerAlarmExperience(
+            taskId = task.id,
+            title = task.title,
+            subtitle = subtitle,
+            description = task.description,
+            isTest = false
+        )
+    }
+
+    fun showTestNotification() {
+        triggerAlarmExperience(
+            taskId = -1L,
+            title = "TaskFlow Background Alarm Works!",
+            subtitle = "Fired reliably from AlarmManager in the background",
+            description = "Tap Dismiss to stop ringing or Snooze to test a 5-minute repeat.",
+            isTest = true
+        )
+    }
+
+    fun triggerAlarmExperience(
+        taskId: Long,
+        title: String,
+        subtitle: String,
+        description: String,
+        isTest: Boolean
+    ) {
+        val startIntent = AlarmRingService.buildStartIntent(
+            context = context,
+            taskId = taskId,
+            title = title,
+            subtitle = subtitle,
+            description = description,
+            isTest = isTest
+        )
+        val startedService = try {
+            ContextCompat.startForegroundService(context, startIntent)
+            true
+        } catch (_: Exception) {
+            false
         }
 
-        val openIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
-            putExtra(EXTRA_OPEN_TASK_ID, task.id)
-            data = Uri.parse("taskflow://task/${task.id}")
+        if (!startedService) {
+            showFallbackAlarmNotification(
+                taskId = taskId,
+                title = title,
+                subtitle = subtitle,
+                description = description,
+                isTest = isTest
+            )
         }
-        val contentIntent = PendingIntent.getActivity(
+    }
+
+    private fun showFallbackAlarmNotification(
+        taskId: Long,
+        title: String,
+        subtitle: String,
+        description: String,
+        isTest: Boolean
+    ) {
+        ensureNotificationChannel()
+        if (!hasNotificationPermission()) return
+
+        val info = ActiveAlarmInfo(
+            taskId = taskId,
+            title = title,
+            subtitle = subtitle,
+            description = description,
+            isTest = isTest
+        )
+        val fullScreenIntent = AlarmActivity.createIntent(context, info)
+        val fullScreenPendingIntent = PendingIntent.getActivity(
             context,
-            task.id.toInt(),
-            openIntent,
+            if (taskId > 0L) taskId.toInt() else TEST_NOTIFICATION_ID,
+            fullScreenIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_reminder)
-            .setContentTitle("Reminder: ${task.title}")
+            .setContentTitle(if (isTest) title else "Alarm: $title")
             .setContentText(subtitle)
             .setStyle(
                 NotificationCompat.BigTextStyle().bigText(
-                    if (task.description.isNotBlank()) {
-                        "$subtitle\n${task.description}"
-                    } else {
-                        subtitle
-                    }
+                    if (description.isNotBlank()) "$subtitle\n$description" else subtitle
                 )
             )
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
             .setSound(soundUri)
             .setDefaults(NotificationCompat.DEFAULT_VIBRATE)
-            .setContentIntent(contentIntent)
+            .setContentIntent(fullScreenPendingIntent)
+            .setFullScreenIntent(fullScreenPendingIntent, true)
             .build()
 
+        val notificationId = if (taskId > 0L) taskId.toInt() else TEST_NOTIFICATION_ID
         try {
-            NotificationManagerCompat.from(context).notify(task.id.toInt(), notification)
+            NotificationManagerCompat.from(context).notify(notificationId, notification)
         } catch (_: SecurityException) {
-            // Permission revoked mid-flight
-        }
-
-        if (playInAppTone) {
-            try {
-                val ringtone = RingtoneManager.getRingtone(context, soundUri)
-                ringtone?.play()
-            } catch (_: Exception) {
-                // Ignore audio playback failures on silent/headless devices
-            }
         }
     }
 
@@ -238,6 +353,25 @@ class TaskReminderManager(private val context: Context) : ReminderScheduler {
             context,
             taskId.toInt(),
             intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun buildOpenTaskPendingIntent(taskId: Long): PendingIntent {
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            if (taskId > 0L) {
+                putExtra(EXTRA_OPEN_TASK_ID, taskId)
+                data = Uri.parse("taskflow://task/$taskId")
+            } else {
+                data = Uri.parse("taskflow://home")
+            }
+        }
+        val requestCode = if (taskId > 0L) taskId.toInt() else TEST_NOTIFICATION_ID
+        return PendingIntent.getActivity(
+            context,
+            requestCode,
+            openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
     }

@@ -72,6 +72,24 @@ object DateUtils {
         return scheduledMillis - (leadTime.minutesBefore * 60_000L)
     }
 
+    /**
+     * Returns (dueDateUtcMillis, hourOfDay, minute) ~15 minutes ahead of current local time
+     * so newly enabled reminders don't silently default to an already-past hour.
+     */
+    fun defaultNextReminderDateTime(nowMillis: Long = System.currentTimeMillis()): Triple<Long, Int, Int> {
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = nowMillis + 15 * 60_000L
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val dateUtc = toUtcMidnightMillis(
+            year = cal.get(Calendar.YEAR),
+            month = cal.get(Calendar.MONTH),
+            dayOfMonth = cal.get(Calendar.DAY_OF_MONTH)
+        )
+        return Triple(dateUtc, cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE))
+    }
+
     fun isOverdue(
         dueDateUtcMillis: Long?,
         isCompleted: Boolean,

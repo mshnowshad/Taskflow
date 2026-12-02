@@ -414,11 +414,13 @@ class TaskFlowViewModel(
     fun onEditorReminderToggle(enabled: Boolean) {
         editorState.update { current ->
             if (enabled) {
+                val (defaultDate, defaultHour, defaultMinute) = DateUtils.defaultNextReminderDateTime()
+                val hasTime = current.dueHour != null && current.dueMinute != null
                 current.copy(
                     reminderEnabled = true,
-                    dueDateUtcMillis = current.dueDateUtcMillis ?: DateUtils.todayUtcMidnightMillis(),
-                    dueHour = current.dueHour ?: 9,
-                    dueMinute = current.dueMinute ?: 0
+                    dueDateUtcMillis = current.dueDateUtcMillis ?: defaultDate,
+                    dueHour = if (hasTime) current.dueHour else defaultHour,
+                    dueMinute = if (hasTime) current.dueMinute else defaultMinute
                 )
             } else {
                 current.copy(reminderEnabled = false)
@@ -460,7 +462,15 @@ class TaskFlowViewModel(
                     priority = current.priority,
                     category = current.category
                 )
-                _events.emit(TaskFlowEvent.ShowMessage("Task added"))
+                _events.emit(
+                    TaskFlowEvent.ShowMessage(
+                        if (current.reminderEnabled && !repository.canScheduleExactAlarms()) {
+                            "Task added. Allow 'Alarms & reminders' in Settings for exact background alerts."
+                        } else {
+                            "Task added"
+                        }
+                    )
+                )
             } else {
                 val oldTrigger = DateUtils.computeReminderTriggerMillis(
                     dueDateUtcMillis = existing.dueDateUtcMillis,
@@ -497,9 +507,33 @@ class TaskFlowViewModel(
                         category = current.category
                     )
                 )
-                _events.emit(TaskFlowEvent.ShowMessage("Task updated"))
+                _events.emit(
+                    TaskFlowEvent.ShowMessage(
+                        if (current.reminderEnabled && !repository.canScheduleExactAlarms()) {
+                            "Task updated. Allow 'Alarms & reminders' in Settings for exact background alerts."
+                        } else {
+                            "Task updated"
+                        }
+                    )
+                )
             }
             editorState.update { it.copy(isVisible = false, titleError = null) }
+        }
+    }
+
+    fun scheduleTestAlarm() {
+        viewModelScope.launch {
+            if (!repository.hasNotificationPermission()) {
+                _events.emit(TaskFlowEvent.ShowMessage("Allow Notifications first to receive the test alarm."))
+                return@launch
+            }
+            repository.scheduleTestAlarm(10_000L)
+            val msg = if (repository.canScheduleExactAlarms()) {
+                "Test alarm set for 10 seconds! Close or minimize TaskFlow now to test background delivery."
+            } else {
+                "Test alarm set (approximate mode — enable 'Alarms & reminders' for exact 10s timing)."
+            }
+            _events.emit(TaskFlowEvent.ShowMessage(msg))
         }
     }
 

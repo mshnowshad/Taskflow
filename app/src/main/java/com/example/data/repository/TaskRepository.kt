@@ -126,6 +126,13 @@ class TaskRepository(
     fun canScheduleExactAlarms(): Boolean =
         reminderScheduler?.canScheduleExactAlarms() ?: true
 
+    fun isIgnoringBatteryOptimizations(): Boolean =
+        reminderScheduler?.isIgnoringBatteryOptimizations() ?: true
+
+    fun scheduleTestAlarm(delayMillis: Long = 10_000L): Long =
+        reminderScheduler?.scheduleTestAlarm(delayMillis)
+            ?: (System.currentTimeMillis() + delayMillis)
+
     suspend fun updateUserName(name: String) = settingsDataStore.updateUserName(name)
 
     suspend fun updateThemePreference(theme: ThemePreference) =

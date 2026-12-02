@@ -15,10 +15,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -48,6 +48,7 @@ import com.example.data.model.TaskSortOrder
 import com.example.data.model.TaskStats
 import com.example.data.model.ThemePreference
 import com.example.data.model.UserSettings
+import com.example.ui.components.AlarmReliabilityCard
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -58,6 +59,7 @@ fun SettingsScreen(
     onSelectTheme: (ThemePreference) -> Unit,
     onSelectDefaultSort: (TaskSortOrder) -> Unit,
     onClearCompleted: () -> Unit,
+    onScheduleTestAlarm: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var nameInput by remember(userSettings.userName) { mutableStateOf(userSettings.userName) }
@@ -210,6 +212,12 @@ fun SettingsScreen(
                 }
             }
         }
+
+        // Background Alarm Reliability Card (expanded in Settings)
+        AlarmReliabilityCard(
+            onScheduleTestAlarm = onScheduleTestAlarm,
+            compactWhenReady = false
+        )
 
         // Data Management Card
         Surface(

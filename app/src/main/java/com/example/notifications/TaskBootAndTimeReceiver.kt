@@ -4,6 +4,7 @@ import android.app.AlarmManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.PowerManager
 import com.example.data.local.TaskDatabase
 import com.example.data.local.toDomain
 import kotlinx.coroutines.CoroutineScope
@@ -27,6 +28,15 @@ class TaskBootAndTimeReceiver : BroadcastReceiver() {
 
         val pendingResult = goAsync()
         val appContext = context.applicationContext
+        val wakeLock = try {
+            val pm = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+            pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "taskflow:boot_reschedule").apply {
+                setReferenceCounted(false)
+                acquire(15_000L)
+            }
+        } catch (_: Exception) {
+            null
+        }
 
         CoroutineScope(Dispatchers.IO).launch {
             try {
@@ -34,6 +44,10 @@ class TaskBootAndTimeReceiver : BroadcastReceiver() {
                 val activeTasks = dao.getActiveReminderTasks().map { it.toDomain() }
                 TaskReminderManager(appContext).rescheduleAllActiveReminders(activeTasks)
             } finally {
+                try {
+                    if (wakeLock?.isHeld == true) wakeLock.release()
+                } catch (_: Exception) {
+                }
                 pendingResult.finish()
             }
         }

@@ -9,10 +9,12 @@ import kotlinx.coroutines.flow.asSharedFlow
 interface ReminderScheduler {
     fun hasNotificationPermission(): Boolean
     fun canScheduleExactAlarms(): Boolean
+    fun isIgnoringBatteryOptimizations(): Boolean
     fun scheduleReminder(task: TaskItem)
     fun cancelReminder(taskId: Long)
     fun rescheduleAllActiveReminders(tasks: List<TaskItem>)
     fun showReminderNotification(task: TaskItem, triggerMillis: Long, playInAppTone: Boolean)
+    fun scheduleTestAlarm(delayMillis: Long = 10_000L): Long
 }
 
 object ReminderEventBus {
